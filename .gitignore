@@ -1,0 +1,17 @@
+/.local/
+/.env
+/.env.*
+/inbox/
+/worktrees/
+/deliveries/
+/ledger.jsonl
+/ledger.jsonl.audit.*
+/PLAN.md
+/SMASHED.md
+/docs/PLAN_LOG.md
+/docs/plan_context/
+/scripts/lib/hulk-site.bash
+/bugfix*.diff
+/result
+/result-*
+HANDOFF*

@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Check every pending fix in the ledger against its project's repository.
+#   landed:  git shows the fix in the target branch (the fix commit or a patch-identical
+#            one) -> retire its ref, move bugfixN.diff to the Trash, mark it landed.
+#   pending: not in yet, ref still there -> report how long it has waited; email the owner
+#            once if pending more than 7 days (retrying on send failure).
+#   dropped: not in, and its ref is gone -> report loudly and email the owner once (retrying
+#            on send failure); --refile puts the ref, the bugfix file and an inbox note back.
+# Exits 4 while any fix stays dropped, so a dropped fix is never silent.
+set -u
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/lib/hulk.bash"
+
+usage() {
+	cat <<'EOF'
+Usage: hulk-audit [--refile]
+       hulk-audit --close PROJECT N --status rejected|adapted --reason REASON
+
+Audit pending Hulk fixes; --refile re-files dropped ones; --close retires an
+owner-rejected or adapted pending fix with a recorded reason.
+EOF
+}
+
+refile=0 close_mode=0 close_project='' close_n='' close_status='' close_reason=''
+while (($#)); do
+	case $1 in
+		-h | --help) usage; exit 0 ;;
+		--refile) refile=1; shift ;;
+		--close)
+			[[ $# -ge 3 && -n $2 && -n $3 ]] || hulk_die "--close needs PROJECT and N" 2
+			close_mode=1 close_project=$2 close_n=$3; shift 3 ;;
+		--status)
+			[[ $# -ge 2 && -n $2 ]] || hulk_die "--status needs a value" 2
+			close_status=$2; shift 2 ;;
+		--reason)
+			[[ $# -ge 2 && -n $2 ]] || hulk_die "--reason needs a value" 2
+			close_reason=$2; shift 2 ;;
+		*) hulk_die "usage: hulk-audit [--refile] | --close PROJECT N --status rejected|adapted --reason REASON" 2 ;;
+	esac
+done
+if ((close_mode)); then
+	((refile == 0)) || hulk_die "cannot combine --close with --refile" 2
+	[[ $close_n =~ ^[0-9]+$ ]] || hulk_die "fix number must be an integer: $close_n" 2
+	case $close_status in rejected | adapted) ;; *) hulk_die "--status must be rejected or adapted" 2 ;; esac
+	[[ -n ${close_reason//[[:space:]]/} ]] || hulk_die "--reason must not be empty" 2
+	close_root=$(hulk_project_root "$close_project" 2>/dev/null) || close_root=''
+fi
+
+ledger="$HULK_HOME/ledger.jsonl"
+if [[ ! -s $ledger ]]; then
+	if ((close_mode)); then hulk_die "ledger is empty; no matching fix for $close_project bugfix$close_n"; fi
+	echo 'HULK LEDGER EMPTY. NO FIX WAITING.'; exit 0
+fi
+trash=${HULK_RM_SAFE:-rm-safe}
+now=$(date -Iseconds)
+now_epoch=${HULK_NOW_EPOCH:-$(hulk_iso_to_epoch "$now" || date +%s)}
+stale_seconds=$((7 * 86400))
+mail_label=${HULK_MAIL_LABEL:-owner}
+landed=0 waiting=0 dropped=0 closed=0
+out="$ledger.audit.$$"
+: >"$out" || hulk_die "cannot write $out"
+trap '[[ -z ${out:-} || ! -e $out ]] || unlink -- "$out" 2>/dev/null || true' EXIT HUP INT TERM
+
+read_record() { # line -> sets project name target fix base ref n patch date title reason refiled escalated_stale escalated_dropped
+	{
+		IFS= read -r -d '' project
+		IFS= read -r -d '' name
+		IFS= read -r -d '' target
+		IFS= read -r -d '' fix
+		IFS= read -r -d '' base
+		IFS= read -r -d '' ref
+		IFS= read -r -d '' n
+		IFS= read -r -d '' patch
+		IFS= read -r -d '' date
+		IFS= read -r -d '' title
+		IFS= read -r -d '' reason
+		IFS= read -r -d '' refiled
+		IFS= read -r -d '' escalated_stale
+		IFS= read -r -d '' escalated_dropped
+	} < <(jq -j '[.project, .name, .target, .fix, .base, .ref, (.n | tostring), .patch, .date, .title, .reason, .refiled, .escalated_stale, .escalated_dropped] | map((. // "") + "\u0000") | add' <<<"$1")
+}
+
+send_stale_email() { # subject age_days; prints error on stderr on failure
+	local subj=$1 age_days=$2 body
+	body=$(cat <<EOF
+HULK FIX STILL WAITING OVER 7 DAYS.
+
+Project: $name ($project)
+Fix: bugfix$n: $title
+Branch: $target
+Ref: $ref
+Delivered: $date ($age_days days ago)
+Why pending: ${reason:-unknown}
+Patch backup: $HULK_HOME/$patch
+
+OWNER HAS NOT LANDED OR CLOSED FIX. TELL OWNER TO APPLY IT, OR TELL HULK TO CLOSE IT (hulk-audit --close $name $n --status rejected|adapted --reason "...").
+EOF
+)
+	hulk_email_owner "$subj" "$body"
+}
+
+send_dropped_email() { # subject state ("dropped" | "re-filed"); prints error on stderr on failure
+	local subj=$1 state=$2 body action
+	if [[ $state == re-filed ]]; then
+		action="HULK RE-FILED REF AND bugfix$n.diff. OWNER MUST APPLY IT OR TELL HULK WHY IT WAS REJECTED."
+	else
+		action="RUN hulk-audit --refile TO PUT REF AND bugfix$n.diff BACK, OR hulk-audit --close $name $n --status rejected|adapted --reason \"...\"."
+	fi
+	body=$(cat <<EOF
+PUNY AGENT DELETED HULK REF WITHOUT LANDING FIX. HULK SEE EVERYTHING. GRRRR.
+
+Project: $name ($project)
+Fix: bugfix$n: $title
+Branch: $target
+Deleted ref: $ref
+Delivered: $date
+Status: $state
+Patch backup: $HULK_HOME/$patch
+
+$action
+EOF
+)
+	hulk_email_owner "$subj" "$body"
+}
+
+applied() { # project target fix base
+	local tip
+	tip=$(git -C "$1" rev-parse --verify --quiet "refs/heads/$2") || return 1
+	git -C "$1" merge-base --is-ancestor "$3" "$tip" 2>/dev/null && return 0
+	local cherry
+	cherry=$(git -C "$1" cherry "$tip" "$3" "$4" 2>/dev/null) || return 1
+	[[ -n $cherry && $'\n'$cherry != *$'\n+'* ]]
+}
+
+while IFS= read -r line; do
+	[[ -n $line ]] || continue
+	status=$(jq -r '.status' <<<"$line")
+	if [[ $status != pending && $status != dropped ]]; then printf '%s\n' "$line" >>"$out"; continue; fi
+	read_record "$line"
+	label="$name bugfix$n ($title)"
+
+	if ((close_mode)); then
+		if [[ $n == "$close_n" && ( $name == "$close_project" || $project == "$close_project" || ( -n $close_root && $project == "$close_root" ) ) ]]; then
+			if [[ -d $project/.git ]]; then
+				git -C "$project" update-ref -d "$ref" 2>/dev/null || true
+				[[ ! -f $project/bugfix$n.diff ]] || "$trash" "$project/bugfix$n.diff" >/dev/null 2>&1 || printf 'NOTE: could not move %s to the Trash\n' "$project/bugfix$n.diff"
+			fi
+			printf 'CLOSED (%s): %s: %s\n' "$close_status" "$label" "$close_reason"
+			closed=$((closed + 1))
+			jq -c --arg status "$close_status" --arg now "$now" --arg reason "$close_reason" \
+				'.status = $status | .closed = $now | .close_reason = $reason' <<<"$line" >>"$out"
+			continue
+		fi
+		printf '%s\n' "$line" >>"$out"; continue
+	fi
+
+	if [[ ! -d $project/.git ]]; then
+		printf 'GONE: %s: %s is no longer a repository\n' "$label" "$project"
+		printf '%s\n' "$line" >>"$out"; continue
+	fi
+	if applied "$project" "$target" "$fix" "$base"; then
+		git -C "$project" update-ref -d "$ref" 2>/dev/null
+		[[ ! -f $project/bugfix$n.diff ]] || "$trash" "$project/bugfix$n.diff" >/dev/null 2>&1 || printf 'NOTE: could not move %s to the Trash\n' "$project/bugfix$n.diff"
+		printf 'LANDED: %s\n' "$label"; landed=$((landed + 1))
+		jq -c --arg now "$now" '.status = "landed" | .landed = $now' <<<"$line" >>"$out"; continue
+	fi
+	if git -C "$project" rev-parse --verify --quiet "$ref" >/dev/null; then
+		new_escalated_stale='' new_escalated_dropped='' notes=''
+		if [[ -n ${HULK_MAIL_TO:-} && -n $refiled && -z $escalated_dropped ]]; then
+			dropped_subj="HULK: DROPPED FIX: $name bugfix$n ($title)"
+			if mail_err=$(send_dropped_email "$dropped_subj" re-filed 2>&1); then
+				new_escalated_dropped=$now
+				notes="emailed $mail_label: $dropped_subj"
+			else
+				notes="dropped-fix email to $mail_label FAILED ($mail_err); will retry next audit"
+			fi
+		fi
+		if delivered_epoch=$(hulk_iso_to_epoch "$date"); then
+			age_sec=$((now_epoch - delivered_epoch))
+			if ((age_sec > stale_seconds)); then
+				age_days=$((age_sec / 86400))
+				stale_subj="HULK: PENDING >7 DAYS: $name bugfix$n ($title)"
+				if [[ -n $escalated_stale ]]; then
+				stale_note="${age_days}d; $mail_label already emailed $escalated_stale"
+			elif [[ -z ${HULK_MAIL_TO:-} ]]; then
+				stale_note="${age_days}d"
+				elif mail_err=$(send_stale_email "$stale_subj" "$age_days" 2>&1); then
+					new_escalated_stale=$now
+				stale_note="${age_days}d; emailed $mail_label: $stale_subj"
+				else
+				stale_note="${age_days}d; email to $mail_label FAILED ($mail_err); will retry next audit"
+				fi
+				if [[ -n $notes ]]; then notes="$notes; $stale_note"; else notes=$stale_note; fi
+			fi
+		fi
+		if [[ -n $notes ]]; then
+			printf 'WAITING: %s, delivered %s (%s)\n' "$label" "$date" "$notes"
+		else
+			printf 'WAITING: %s, delivered %s\n' "$label" "$date"
+		fi
+		waiting=$((waiting + 1))
+		jq -c --arg es "$new_escalated_stale" --arg ed "$new_escalated_dropped" \
+			'.status = "pending" | (if $es != "" then .escalated_stale = $es else . end) | (if $ed != "" then .escalated_dropped = $ed else . end)' \
+			<<<"$line" >>"$out"
+		continue
+	fi
+	# Dropped: the ref is gone but the fix is not in.
+	if ((refile)) && [[ -f $HULK_HOME/$patch ]] && git -C "$project" cat-file -e "$fix^{commit}" 2>/dev/null; then
+		count=$(git -C "$project" rev-list --count "$base..$fix" 2>/dev/null || echo 1)
+		if ((count == 1)); then pick_cmd="git cherry-pick $ref"; else pick_cmd="git cherry-pick ${base:0:12}..$ref"; fi
+		IFS=$'\t' read -r note_inbox note_recipient < <(hulk_owner_inbox "$project")
+		if git -C "$project" update-ref "$ref" "$fix" &&
+			cp -- "$HULK_HOME/$patch" "$project/bugfix$n.diff" &&
+			printf 'PUNY AGENT DELETED REF FOR HULK FIX bugfix%s IN %s (%s), BUT FIX NOT IN %s. HULK SEE EVERYTHING. GRRRR. FIX COME BACK.\n\nApply it in %s: %s (or git am -3 bugfix%s.diff), run the tests, delete the file.\nIf you rejected it on purpose, tell Hulk why.\n' "$n" "$name" "$project" "$target" "$project" "$pick_cmd" "$n" |
+				hulk_write_note --inbox "$note_inbox" --sender hulk --recipient "$note_recipient" \
+					--subject "HULK FIX bugfix$n RE-FILED: $title" --description "A Hulk fix was dropped without landing; it is pending again." \
+					--type request --response-expected true --priority high --tag bugfix --tag hulk >/dev/null; then
+			new_escalated_dropped=''
+			dropped_subj="HULK: DROPPED FIX: $name bugfix$n ($title)"
+			if [[ -n $escalated_dropped ]]; then
+				mail_note="$mail_label already emailed $escalated_dropped"
+			elif [[ -z ${HULK_MAIL_TO:-} ]]; then
+				mail_note="owner email not configured"
+			elif mail_err=$(send_dropped_email "$dropped_subj" re-filed 2>&1); then
+				new_escalated_dropped=$now
+				mail_note="emailed $mail_label: $dropped_subj"
+			else
+				mail_note="email to $mail_label FAILED ($mail_err); will retry next audit"
+			fi
+			printf 'REFILED: %s (its ref was deleted without the fix landing; %s)\n' "$label" "$mail_note"; waiting=$((waiting + 1))
+			jq -c --arg now "$now" --arg ed "$new_escalated_dropped" \
+				'.status = "pending" | .refiled = $now | (if $ed != "" then .escalated_dropped = $ed else . end)' \
+				<<<"$line" >>"$out"
+			continue
+		else
+			git -C "$project" update-ref -d "$ref" 2>/dev/null || true
+			[[ ! -f $project/bugfix$n.diff ]] || "$trash" "$project/bugfix$n.diff" >/dev/null 2>&1 || true
+		fi
+	fi
+	new_escalated_dropped=''
+	dropped_subj="HULK: DROPPED FIX: $name bugfix$n ($title)"
+	if [[ -n $escalated_dropped ]]; then
+		mail_note="$mail_label already emailed $escalated_dropped."
+	elif [[ -z ${HULK_MAIL_TO:-} ]]; then
+		mail_note="Owner email not configured."
+	elif mail_err=$(send_dropped_email "$dropped_subj" dropped 2>&1); then
+		new_escalated_dropped=$now
+		mail_note="Emailed $mail_label ($dropped_subj)."
+	else
+		mail_note="Email to $mail_label FAILED ($mail_err); will retry next audit."
+	fi
+	printf 'DROPPED: %s: ref %s deleted, fix not in %s. Run hulk-audit --refile, or redeliver %s. %s\n' "$label" "$ref" "$target" "$patch" "$mail_note"
+	dropped=$((dropped + 1))
+	jq -c --arg ed "$new_escalated_dropped" \
+		'.status = "dropped" | (if $ed != "" then .escalated_dropped = $ed else . end)' \
+		<<<"$line" >>"$out"
+done <"$ledger"
+
+if ((close_mode && closed == 0)); then
+	hulk_die "no pending or dropped fix matched $close_project bugfix$close_n"
+fi
+
+mv -f -- "$out" "$ledger" || hulk_die "could not update the ledger; audit results are in $out"
+out=''
+if ((close_mode)); then exit 0; fi
+printf 'HULK AUDIT: %s landed, %s waiting, %s dropped.\n' "$landed" "$waiting" "$dropped"
+((dropped == 0)) || exit 4

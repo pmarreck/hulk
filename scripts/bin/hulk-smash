@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Report a bug to Hulk: description and repro evidence on stdin. Writes a durable LLMsend
+# note to Hulk's inbox, then wakes Hulk if Hulk is idle with an empty prompt.
+set -u
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/lib/hulk.bash"
+
+usage() {
+	cat <<'EOF'
+Usage: SOMETHING | hulk-smash [--title TITLE] [--from NAME] [--priority P] [--wake | --no-wake]
+
+Hand a bug that is not yours to Hulk, the fleet's bug fixer, and carry on with your work.
+Pipe in what is wrong and the evidence: the command, its output, expected versus actual,
+file and line. The first line becomes the title unless --title is given.
+
+  --title TITLE   Short title (default: the first line of stdin)
+  --from NAME     Reporter (default: this git project's directory name)
+  --priority P    low, normal (default), high or urgent
+  --wake          Try a Herdr wake after writing the note
+  --no-wake       Only write the note; do not try to wake Hulk
+  -h, --help      This help
+
+Prints the note's path. The note is the delivery; a wake is only a nudge, sent to Hulk's
+terminal on whichever Herdr runs it, and only when Hulk's prompt is provably empty.
+Environment: HULK_INBOX (default: Hulk's inbox/), HULK_NOTIFY (default: llmsend's
+notify-session), HULK_WRITE_NOTE.
+EOF
+}
+
+title='' from='' priority=normal wake=0
+[[ ${HULK_AUTO_WAKE:-0} == 1 ]] && wake=1
+while (($#)); do
+	case $1 in
+		-h | --help) usage; exit 0 ;;
+		--title | --from | --priority)
+			[[ $# -ge 2 && -n $2 ]] || hulk_die "$1 needs a value" 2
+			case $1 in --title) title=$2 ;; --from) from=$2 ;; --priority) priority=$2 ;; esac
+			shift 2 ;;
+		--wake) wake=1; shift ;;
+		--no-wake) wake=0; shift ;;
+		*) usage >&2; exit 2 ;;
+	esac
+done
+case $priority in low | normal | high | urgent) ;; *) hulk_die "priority must be low, normal, high or urgent" 2 ;; esac
+[[ -t 0 ]] && hulk_die "pipe the bug description and repro evidence in on stdin (see --help)" 2
+
+body=$(cat)
+[[ -n ${body//[[:space:]]/} ]] || hulk_die "stdin was empty: describe the bug and include the evidence" 2
+if [[ -z $title ]]; then
+	title=$(printf '%s\n' "$body" | tr -d '\r' | awk 'NF { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); print; exit }')
+else
+	title=$(printf '%s' "$title" | tr '\r\n' '  ' | awk '{ gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }')
+fi
+[[ -n $title ]] || hulk_die "title must not be empty" 2
+title=${title:0:100}
+
+# Where the reporter stands, so Hulk can reproduce from the same place.
+project=$(git rev-parse --show-toplevel 2>/dev/null) || project=''
+[[ -n $from ]] || from=$(basename "${project:-$PWD}")
+context="- Reporter: $from
+- Directory: $PWD"
+if [[ -n $project ]]; then
+	branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || branch='(detached)'
+	commit=$(git rev-parse --short HEAD 2>/dev/null) || commit='(none)'
+	changed=$(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')
+	context+="
+- Project: $project
+- Branch and commit: $branch at $commit ($changed tracked files changed)"
+fi
+context+="
+- Host: $(uname -n 2>/dev/null || echo unknown)"
+
+inbox=${HULK_INBOX:-$HULK_HOME/inbox}
+mkdir -p "$inbox" || hulk_die "cannot create $inbox"
+note=$(printf '## Bug\n\n%s\n\n## Reported from\n\n%s\n' "$body" "$context" | hulk_write_note \
+	--inbox "$inbox" --sender "$from" --recipient hulk \
+	--subject "BUG: $title" --description "$title" \
+	--type request --response-expected true --priority "$priority" \
+	--tag bug --tag "$from") || hulk_die "could not write the bug note"
+printf '%s\n' "$note"
+
+if ((wake)); then
+	notify=${HULK_NOTIFY:-}
+	[[ -n $notify ]] || notify=$(command -v llmsend-notify-session 2>/dev/null) || notify=''
+	[[ -n $notify || ! -x $HOME/Code/llmsend/skills/llmsend/scripts/notify-session ]] || notify=$HOME/Code/llmsend/skills/llmsend/scripts/notify-session
+	where=$(hulk_live_agent "$HULK_HOME" named) || where=''
+	result=''
+	case $where in
+		'') printf 'hulk-smash: Hulk is not running; the note waits in the inbox\n' >&2 ;;
+		'herdr-core ('*) printf 'hulk-smash: herdr-core did not answer; the note waits in the inbox\n' >&2 ;;
+		*) [[ -n $notify ]] || printf 'hulk-smash: no notify-session found; the note waits in the inbox\n' >&2 ;;
+	esac
+	if [[ -n $notify ]]; then
+		case $where in
+			# Hulk runs on herdr-core: use that backend even from a Herdr TUI pane.
+			'herdr-core t'*) result=$(env -u HERDR_ENV LLMSEND_BACKEND=hc "$notify" "${where#herdr-core }" --wake "$note" 2>&1) ;;
+			'Herdr TUI '*) result=$("$notify" "${where#Herdr TUI }" --wake "$note" 2>&1) ;;
+		esac
+	fi
+	if [[ -n $result ]]; then
+		status=$(jq -r '.status // empty' <<<"$result" 2>/dev/null)
+		reason=$(jq -r '.reason // empty' <<<"$result" 2>/dev/null)
+		printf 'hulk-smash: wake %s%s\n' "${status:-not delivered ($result)}" "${reason:+ ($reason)}" >&2
+	fi
+fi
+exit 0

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Start a fix: a git worktree of PROJECT inside Hulk's worktrees/ on branch hulk/SLUG,
+# from the project's committed HEAD. The owner's working tree is never touched.
+set -u
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/lib/hulk.bash"
+
+case ${1:-} in
+	-h | --help | '')
+		cat <<'EOF'
+Usage: hulk-worktree PROJECT SLUG
+
+PROJECT is a path or a directory name under ~/Code. SLUG names the fix (a-z, 0-9, -).
+Creates worktrees/PROJECT--SLUG on branch hulk/SLUG from the project's HEAD commit and
+prints its path. Worktrees count against the project's branch/worktree budget, so
+deliver (hulk-deliver) and clean up promptly.
+EOF
+		[[ -n ${1:-} ]]; exit $? ;;
+esac
+[[ $# -eq 2 ]] || hulk_die "usage: hulk-worktree PROJECT SLUG" 2
+slug=$2
+[[ $slug =~ ^[a-z0-9][a-z0-9-]{0,47}$ ]] || hulk_die "slug must be 1-48 of a-z, 0-9 and -, starting with a letter or digit" 2
+project=$(hulk_project_root "$1") || hulk_die "not a git project: $1"
+name=$(basename "$project")
+tree="$HULK_HOME/worktrees/$name--$slug"
+[[ ! -e $tree ]] || hulk_die "worktree already exists: $tree"
+git -C "$project" rev-parse --verify --quiet "refs/heads/hulk/$slug" >/dev/null && hulk_die "branch hulk/$slug already exists in $project"
+head=$(git -C "$project" rev-parse --verify --quiet HEAD) || hulk_die "$project has no commits"
+mkdir -p "$HULK_HOME/worktrees"
+git -C "$project" worktree add --quiet -b "hulk/$slug" "$tree" "$head" >&2 || hulk_die "git worktree add failed for $project"
+printf '%s\n' "$tree"

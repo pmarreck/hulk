@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Deliver a finished fix from a Hulk worktree so it cannot be lost.
+#   Direct:  no agent is live in the project, its tracked tree is clean, its branch has
+#            not moved since the worktree began, and it is not an always-pending
+#            shared/system repository -> fast-forward the project's branch.
+#   Pending: otherwise -> refs/hulk/pending/BRANCH/N in the project's repository,
+#            bugfixN.diff in its root and a note in its inbox. The fleet's commit gate
+#            (git-pending-fix-gate) refuses commits on BRANCH until git shows the fix in.
+# Either way the patch is copied to deliveries/, the ledger gets a record and the
+# worktree and its branch are removed.
+set -u
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/lib/hulk.bash"
+
+usage() {
+	cat <<'EOF'
+Usage: hulk-deliver WORKTREE [--title TITLE] [--reporter NAME]
+
+WORKTREE is a clean Hulk worktree (made by hulk-worktree) whose hulk/ branch has the fix
+committed on top of the project's code. Prints how the fix was delivered.
+EOF
+}
+tree='' title='' reporter=''
+while (($#)); do
+	case $1 in
+		-h | --help) usage; exit 0 ;;
+		--title | --reporter)
+			[[ $# -ge 2 && -n $2 ]] || hulk_die "$1 needs a value" 2
+			case $1 in --title) title=$2 ;; --reporter) reporter=$2 ;; esac
+			shift 2 ;;
+		-*) usage >&2; exit 2 ;;
+		*) [[ -z $tree ]] || hulk_die "one worktree at a time" 2; tree=$1; shift ;;
+	esac
+done
+[[ -n $tree && -d $tree ]] || { usage >&2; exit 2; }
+tree=$(cd "$tree" && pwd -P)
+[[ $tree == "$HULK_HOME/worktrees/"* ]] || hulk_die "not a Hulk worktree (expected under $HULK_HOME/worktrees): $tree"
+fix_branch=$(git -C "$tree" symbolic-ref --quiet --short HEAD) || hulk_die "worktree is not on a branch"
+[[ $fix_branch == hulk/* ]] || hulk_die "worktree branch must be hulk/*, not $fix_branch"
+[[ -z $(git -C "$tree" status --porcelain) ]] || hulk_die "worktree has uncommitted changes; commit the fix (and only the fix) first"
+
+common=$(cd "$tree" && cd "$(git rev-parse --git-common-dir)" && pwd -P) || hulk_die "cannot find the project's repository"
+[[ ${common##*/} == .git ]] || hulk_die "unsupported repository layout: $common"
+project=${common%/.git}
+name=$(basename "$project")
+target=$(git -C "$project" symbolic-ref --quiet --short HEAD) || hulk_die "$project is on a detached HEAD; ask its owner which branch takes the fix"
+fix=$(git -C "$tree" rev-parse HEAD)
+owner_head=$(git -C "$project" rev-parse HEAD)
+base=$(git -C "$project" merge-base "$owner_head" "$fix") || hulk_die "fix and project share no history"
+count=$(git -C "$project" rev-list --count "$base..$fix")
+((count > 0)) || hulk_die "nothing to deliver: the worktree has no commits beyond the project's code"
+[[ -n $title ]] || title=$(git -C "$project" log --reverse --format=%s "$base..$fix" | head -n 1)
+slug=${fix_branch#hulk/}
+date=$(date -Iseconds)
+
+# Keep Hulk's own copy of every delivered patch, whatever happens to the owner's copy.
+mkdir -p "$HULK_HOME/deliveries/$name"
+stem="$HULK_HOME/deliveries/$name/${date%%T*}-$slug"
+copy="$stem.patch"
+suffix=2
+while [[ -e $copy ]]; do
+	copy="$stem-$suffix.patch"
+	suffix=$((suffix + 1))
+done
+git -C "$project" format-patch --stdout "$base..$fix" >"$copy" || hulk_die "could not write $copy"
+
+reason=''
+if matched=$(hulk_always_pending "$project"); then reason="it is an always-pending shared/system repository ($matched)"
+elif [[ ${HULK_DIRECT_DELIVERY:-0} != 1 ]]; then reason="owner review is required"
+elif live=$(hulk_live_agent "$project"); then reason="an agent is live there ($live)"
+elif [[ -n $(git -C "$project" status --porcelain --untracked-files=no) ]]; then reason="its working tree has uncommitted changes"
+elif [[ $owner_head != "$base" ]]; then reason="its $target branch moved on since the fix began"
+fi
+
+record() { # delivery status -> the ledger record as JSON
+	jq -cn --arg date "$date" --arg project "$project" --arg name "$name" --arg slug "$slug" \
+		--arg title "$title" --arg delivery "$1" --arg status "$2" --arg fix "$fix" --arg base "$base" \
+		--arg target "$target" --arg patch "${copy#"$HULK_HOME"/}" --arg reporter "$reporter" --arg reason "$reason" \
+		'{date:$date, project:$project, name:$name, slug:$slug, title:$title, delivery:$delivery, status:$status,
+		  fix:$fix, base:$base, target:$target, patch:$patch, reporter:$reporter, reason:$reason}'
+}
+cleanup() {
+	git -C "$project" worktree remove "$tree" >&2 || hulk_die "could not remove worktree $tree"
+	git -C "$project" branch -q -D "$fix_branch" >&2 || hulk_die "could not delete branch $fix_branch"
+}
+
+if [[ -z $reason ]]; then
+	git -C "$project" merge --quiet --ff-only "$fix" >&2 || hulk_die "fast-forward of $target failed"
+	hulk_ledger_add "$(record direct landed)"
+	cleanup
+	printf 'DELIVERED DIRECT: %s %s now has "%s" (%s). Push it following %s'"'"'s push rules.\n' "$name" "$target" "$title" "${fix:0:12}" "$name"
+	exit 0
+fi
+
+n=$(hulk_next_fix_number "$project")
+ref="refs/hulk/pending/$target/$n"
+git -C "$project" update-ref "$ref" "$fix" || hulk_die "could not record $ref"
+cp -- "$copy" "$project/bugfix$n.diff" || { git -C "$project" update-ref -d "$ref" 2>/dev/null; hulk_die "could not write bugfix$n.diff"; }
+log=$(git -C "$project" log --reverse --format='- %s%n%n%w(0,2,2)%b' "$base..$fix")
+if ((count == 1)); then
+	pick_cmd="git cherry-pick $ref"
+else
+	pick_cmd="git cherry-pick ${base:0:12}..$ref"
+fi
+IFS=$'\t' read -r note_inbox note_recipient < <(hulk_owner_inbox "$project")
+gate_note=''
+if [[ ${HULK_COMMIT_GATE:-0} == 1 ]]; then
+	gate_note=$(cat <<'GATE'
+
+The pending-fix commit gate checks the branch for the patch. If you reject or
+adapt it, tell Hulk why. Use `ALLOW_PENDING_BUGFIX='reason'` to proceed once
+while Hulk records the decision.
+GATE
+)
+fi
+if ! note=$(cat <<EOF | hulk_write_note --inbox "$note_inbox" --sender hulk --recipient "$note_recipient" \
+	--subject "HULK FIX bugfix$n: $title" --description "Hulk fixed a bug in $name. Review bugfix$n for $target." \
+	--type request --response-expected false --priority high --tag bugfix --tag hulk
+## PUNY BUG NO MATCH FOR HULK. FIX WAITING FOR YOU.
+
+HULK SMASHED BUG IN $name ($project). HULK NO COMMIT DIRECTLY BECAUSE: $reason.
+
+$log
+
+## Apply it
+
+    $pick_cmd
+    # or: git am -3 bugfix$n.diff
+
+(Run in \`$project\`.) Then run the tests and tell Hulk when the fix lands.
+Hulk audits the branch before retiring the pending ref and patch.$gate_note
+EOF
+); then
+	git -C "$project" update-ref -d "$ref" 2>/dev/null
+	"${HULK_RM_SAFE:-rm-safe}" "$project/bugfix$n.diff" >/dev/null 2>&1 || true
+	hulk_die "inbox note failed; rolled back $ref and bugfix$n.diff (worktree kept at $tree)"
+fi
+hulk_ledger_add "$(record pending pending | jq -c --arg ref "$ref" --argjson n "$n" --arg note "$note" '. + {ref:$ref, n:$n, note:$note}')"
+cleanup
+printf 'DELIVERED PENDING: %s bugfix%s (%s) waits for its owner because %s. Note: %s\n' "$name" "$n" "$ref" "$reason" "$note"
